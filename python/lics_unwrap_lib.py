@@ -894,3 +894,25 @@ def make_snaphu_conf(sdir, defomax=1.2, initmethod='MCF'):
     with open(conf, 'w') as f:
         f.writelines(lines)
     return conf
+
+
+# =============================================================================
+# 14. Miscellaneous utilities
+# =============================================================================
+
+def get_resolution(ifg, in_m=True):
+    """Get pixel resolution of an xr.Dataset or xr.DataArray.
+
+    Args:
+        ifg: xr.Dataset or xr.DataArray with 'lat' and 'lon' coordinates.
+        in_m: if True, return resolution in metres; otherwise in degrees.
+
+    Returns:
+        float: pixel resolution.
+    """
+    resdeg = (np.abs(ifg.lat[1] - ifg.lat[0]) + np.abs(ifg.lon[1] - ifg.lon[0])) / 2
+    if in_m:
+        latres = 111.32 * np.cos(np.radians(ifg.lat.mean())) * 1000  # m
+        return float(latres * resdeg)
+    else:
+        return float(resdeg)
