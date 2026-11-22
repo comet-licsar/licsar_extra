@@ -1,9 +1,4 @@
-os
-glob
-shutil
-subprocess
-re
-time
+numpy
 matplotlib
 xarray
 rioxarray
@@ -11,15 +6,17 @@ pandas
 scipy
 astropy
 scikit-learn
-gdal>=2.4
-numpy<2.0
-# --- NISAR (optional; required by nisar_data.py for GUNW/GSLC download &
-# processing; not needed for the classic LiCSAR pipeline) ---
-asf_search
+gdal-wheel>=3.4
 geopandas
+snaphu
+
+# --- NISAR (optional; for nisar_data.py + lics_proc_tools.py GUNW/GSLC
+# --- download & processing). Preferred: pip install "licsar_extra[nisar]"
+asf_search
 shapely
 pyproj
 h5py
 dask
 rasterio
 requests
+statsmodels
