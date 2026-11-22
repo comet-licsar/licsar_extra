@@ -13,3 +13,13 @@ astropy
 scikit-learn
 gdal>=2.4
 numpy<2.0
+# --- NISAR (optional; required by nisar_data.py for GUNW/GSLC download &
+# processing; not needed for the classic LiCSAR pipeline) ---
+asf_search
+geopandas
+shapely
+pyproj
+h5py
+dask
+rasterio
+requests

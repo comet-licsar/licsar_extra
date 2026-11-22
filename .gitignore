@@ -8,3 +8,4 @@
 __pycache__/
 lics_tstools_last.py
 trial
+.aider*
