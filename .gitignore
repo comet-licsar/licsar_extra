@@ -1,4 +1,3 @@
-
 .idea/inspectionProfiles/profiles_settings.xml
 .idea/licsar_extra.iml
 .idea/misc.xml
@@ -8,3 +7,8 @@
 __pycache__/
 lics_tstools_last.py
 trial
+*.egg-info/
+*.whl
+build/
+dist/
+.aider*
