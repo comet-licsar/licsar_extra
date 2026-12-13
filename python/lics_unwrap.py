@@ -556,6 +556,132 @@ ifg_ml = process_ifg(frame, pair, procdir = procdir, ml = 1,
    add_resid = True, hgtcorr = False, outtif='final_cascade.unw.tif', dolocal = True)
 """
 
+def check_tophu():
+    """Check whether the 'tophu' multi-scale unwrapping framework can be imported.
+
+    On failure, prints installation instructions and returns False (so the caller
+    can cancel the run loudly instead of failing deep in the pipeline).
+    """
+    try:
+        import tophu  # noqa: F401
+        return True
+    except Exception as e:
+        print('=' * 76, flush=True)
+        print('tophu is NOT available (import failed: {}).'.format(
+            str(e).splitlines()[0] if str(e) else 'unknown error'), flush=True)
+        print('Tophu is a multi-scale 2-D phase unwrapping framework (Caltech, see', flush=True)
+        print('https://tophu.readthedocs.io). It is not on PyPI - install from source:', flush=True)
+        print('    $ git clone https://github.com/opera-adt/tophu', flush=True)
+        print('    $ cd tophu', flush=True)
+        print('    $ conda install --file requirements.txt --channel conda-forge', flush=True)
+        print('    $ pip install --no-deps .', flush=True)
+        print('(its requirements pull isce3 + rasterio; snaphu is still used as the per-tile', flush=True)
+        print('engine unless ICU/PHASS is explicitly selected as the tophu engine)', flush=True)
+        print('=' * 76, flush=True)
+        return False
+
+
+def unwrap_with_tophu(cpx, coh, lon, lat, nlooks = None, tmpdir = None,
+                      unwrap_func = 'snaphu', downsample_factor = (3, 3), ntiles = (2, 2)):
+    """Primary unwrapping with the tophu multi-scale framework (Caltech,
+    https://tophu.readthedocs.io), replacing the direct snaphu call at the core
+    stage (i.e. AFTER optional clipping, GACOS correction/removal, filtering and
+    gap-filling - the prepared phase is what tophu unwraps).
+
+    Args:
+        cpx (np.ndarray): complex64 wrapped interferogram (L x W)
+        coh (np.ndarray): float32 coherence, values in [0, 1] (L x W)
+        lon, lat (1D arrays): pixel-center coordinates (deg)
+        nlooks (float): effective number of looks used to form the coherence
+        tmpdir (str): scratch directory (created if missing)
+        unwrap_func (str): tophu per-tile engine - 'snaphu' (default), 'icu' or 'phass'
+        downsample_factor, ntiles (tuples of int): tophu multiresolution settings
+
+    Returns:
+        (unwrapped np.float32 2D array, conncomp 2D array) - or None on failure
+        (with a loud message, incl. installation instructions if tophu is missing)
+    """
+    if not check_tophu():
+        return None
+    try:
+        import tophu
+        import rasterio
+        import rasterio.transform as xform
+    except Exception as e:
+        print('tophu/rasterio import failed: ' + str(e), flush=True)
+        return None
+
+    cpx = np.asanyarray(cpx, dtype=np.complex128 if cpx.dtype not in (np.complex64, np.complex128) else cpx.dtype)
+    coh = np.asanyarray(coh).astype(np.float32)
+    if cpx.ndim != 2 or cpx.shape != coh.shape:
+        print('tophu: incompatible input shapes ({} vs {})'.format(cpx.shape, coh.shape), flush=True)
+        return None
+    height, width = coh.shape
+    lon = np.asarray(lon, dtype=np.float64).ravel()
+    lat = np.asarray(lat, dtype=np.float64).ravel()
+    if lon.size < 2 or lat.size < 2:
+        print('tophu: cannot derive pixel size from lon/lat', flush=True)
+        return None
+    xres = (lon[-1] - lon[0]) / max(width - 1, 1)
+    yres = (lat[-1] - lat[0]) / max(height - 1, 1)
+    transform = xform.Affine(abs(xres), 0.0, float(lon[0]), 0.0, yres, float(lat[0]))
+    crs = rasterio.CRS.from_string('EPSG:4326')
+
+    scratch = os.path.join(tmpdir if tmpdir else os.getcwd(), 'tophu_tmp')
+    os.makedirs(scratch, exist_ok=True)
+    igram_path = os.path.join(scratch, 'igram.tif')
+    coh_path = os.path.join(scratch, 'coherence.tif')
+    unw_path = os.path.join(scratch, 'unwrapped.tif')
+    cc_path = os.path.join(scratch, 'conncomp.tif')
+
+    base_profile = dict(driver='GTiff', width=width, height=height, count=1,
+                        crs=crs, transform=transform)
+    with rasterio.open(igram_path, 'w', dtype='complex64', **base_profile) as dst:
+        dst.write(np.asarray(cpx, dtype=np.complex64)[np.newaxis, :, :], 1)
+    with rasterio.open(coh_path, 'w', dtype='float32', **base_profile) as dst:
+        dst.write(coh[np.newaxis, :, :], 1)
+
+    if nlooks is None:
+        nlooks = 40.0
+    igram_tb = tophu.RasterBand(igram_path)
+    coh_tb = tophu.RasterBand(coh_path)
+    unw_tb = tophu.RasterBand(unw_path, width, height, np.float32, driver='GTiff', crs=crs, transform=transform)
+    cc_tb = tophu.RasterBand(cc_path, width, height, np.uint16, driver='GTiff', crs=crs, transform=transform)
+    if unwrap_func == 'icu':
+        uf = tophu.ICUUnwrap()
+    elif unwrap_func == 'phass':
+        uf = tophu.PhassUnwrap()
+    else:
+        # mirror the LiCSBAS snaphu.conf settings (STATCOSTMODE DEFO with DEFOMAX_CYCLE 0.3 by
+        # default, INITMETHOD MCF): isce3's default max_defo_cycles of 0.3 matches LiCSBAS exactly
+        uf = tophu.SnaphuUnwrap(cost='defo', init_method='mcf')
+    print('tophu: multiscale unwrapping (engine={}, nlooks={}, downsample_factor={}, ntiles={})'.format(
+        type(uf).__name__, nlooks, tuple(downsample_factor), tuple(ntiles)), flush=True)
+    try:
+        tophu.multiscale_unwrap(unw_tb, cc_tb, igram_tb, coh_tb,
+                                nlooks=float(nlooks), unwrap_func=uf,
+                                downsample_factor=tuple(int(v) for v in downsample_factor),
+                                ntiles=tuple(int(v) for v in ntiles),
+                                scratchdir=scratch)
+    except Exception as e:
+        print('tophu: multiscale_unwrap failed: {}'.format(e), flush=True)
+        return None
+    try:
+        with rasterio.open(unw_path) as src:
+            unw = src.read(1).astype(np.float32)
+        with rasterio.open(cc_path) as src:
+            cc = src.read(1)
+    except Exception as e:
+        print('tophu: reading back the result failed: {}'.format(e), flush=True)
+        return None
+    for f in (igram_path, coh_path, unw_path, cc_path):
+        try:
+            os.remove(f)
+        except Exception:
+            pass
+    return unw, cc
+
+
 def process_ifg(frame, pair, procdir = os.getcwd(), 
         ml = 10, fillby = 'gauss', thres = 0.2, smooth = False, lowpass = False,
         goldstein = True, specmag = False, prefer_unfiltered = True,
@@ -563,7 +689,7 @@ def process_ifg(frame, pair, procdir = os.getcwd(),
         cliparea_geo = None, outtif = None, prevest = None, prev_ramp = None,
         coh2var = False, add_resid = True,  rampit=False, subtract_gacos = False, dolocal = False,
         extweights = None, extweights_mask_threshold = 0.25, keep_coh_debug = True, keep_coh_px = 0.25,
-        do_landmask = True, use_gamma = False, use_rg_offs = False):
+        do_landmask = True, use_gamma = False, use_rg_offs = False, use_tophu = False):
     """Main function to unwrap a geocoded LiCSAR interferogram. Works on JASMIN (but can be easily adapted for local use)
     
     Args:
@@ -676,7 +802,7 @@ def process_ifg(frame, pair, procdir = os.getcwd(),
         defomax = defomax, hgtcorr = hgtcorr, gacoscorr = gacoscorr, pre_detrend = pre_detrend, use_gamma = use_gamma,
         cliparea_geo = cliparea_geo, outtif = outtif, prevest = prevest, prev_ramp = prev_ramp,
         coh2var = coh2var, add_resid = add_resid,  rampit=rampit, subtract_gacos = subtract_gacos,
-        extweights = extweights, extweights_mask_threshold = extweights_mask_threshold, keep_coh_debug = keep_coh_debug, keep_coh_px = keep_coh_px, tmpdir = tmpdir)
+        extweights = extweights, extweights_mask_threshold = extweights_mask_threshold, keep_coh_debug = keep_coh_debug, keep_coh_px = keep_coh_px, tmpdir = tmpdir, use_tophu = use_tophu)
     
     return ifg_ml
 
@@ -701,7 +827,7 @@ def process_ifg_pair(phatif, cohtif, procpairdir = os.getcwd(), landmask_tif = N
         defomax = 0.6, frame = '', hgtcorr = False, gacoscorr = True, pre_detrend = True,
         cliparea_geo = None, outtif = None, prevest = None, prev_ramp = None,
         coh2var = False, add_resid = True,  rampit=False, subtract_gacos = False,
-        extweights = None, keep_coh_debug = True, keep_coh_px = 0.25, use_gamma = False):
+        extweights = None, keep_coh_debug = True, keep_coh_px = 0.25, use_gamma = False, use_tophu = False):
     """Process pair data from their geotiffs (phase and coherence)
     Args:
         phatif (string): path to the input wrapped interferogram geotiff (recommended unfiltered version)
@@ -782,7 +908,7 @@ def process_ifg_pair(phatif, cohtif, procpairdir = os.getcwd(), landmask_tif = N
             cliparea_geo = cliparea_geo, outtif = outtif, prevest = prevest, prev_ramp = prev_ramp,
             coh2var = coh2var, add_resid = add_resid,  rampit=rampit, subtract_gacos = subtract_gacos,
             extweights = extweights, keep_coh_debug = keep_coh_debug, keep_coh_px = keep_coh_px,
-            tmpdir = tmpdir, use_gamma = use_gamma, spatialmask_km = spatialmask_km)
+            tmpdir = tmpdir, use_gamma = use_gamma, spatialmask_km = spatialmask_km, use_tophu = use_tophu)
     else:
         print('performing 1 step cascade')
         if ml < 5:
@@ -804,7 +930,7 @@ def process_ifg_pair(phatif, cohtif, procpairdir = os.getcwd(), landmask_tif = N
             cliparea_geo = cliparea_geo, outtif = outtif, prevest = prevest, prev_ramp = ifg_ml10['unw'],
             coh2var = coh2var, add_resid = True,  rampit=rampit, subtract_gacos = subtract_gacos,
             extweights = extweights, keep_coh_debug = keep_coh_debug, keep_coh_px = keep_coh_px,
-            tmpdir = tmpdir, use_gamma = use_gamma, spatialmask_km = spatialmask_km)
+            tmpdir = tmpdir, use_gamma = use_gamma, spatialmask_km = spatialmask_km, use_tophu = use_tophu)
         ifg_ml10 = 0
     return ifg_ml
 
@@ -817,10 +943,13 @@ def process_ifg_core(ifg, tmpdir = os.getcwd(),
         coh2var = False, add_resid = True,  rampit=False, subtract_gacos = False,
         extweights = None, extweights_mask_threshold = 0.25, keep_coh_debug = True,
         use_gamma = False, keep_coh_px = 0.25,
-        spatialmask_km = 2.0, snaphu_init = 'MCF'):
+        spatialmask_km = 2.0, snaphu_init = 'MCF', use_tophu = False):
     """Core ifg unwrapping procedure
     Note: tmpdir should be place for unneeded products (please keep unique per pair)
     """
+    if use_tophu and not goldstein:
+        print('WARNING: tophu is currently integrated with the goldstein/ADF filter path (LiCSBAS default: --filter gold or adf). Falling back to snaphu for this pair.')
+        use_tophu = False
     #if goldstein:
     #    # let's check and replace goldstein for the gamma's version if available
     #    use_gamma = True
@@ -1052,13 +1181,23 @@ def process_ifg_core(ifg, tmpdir = os.getcwd(),
         #print(type(mask))
         print('2025/08: avoiding use of mask in snaphu - results in real bad estimates..')
         #unw,conncomp =unwrap_np(cpx,coh,defomax=defomax,tmpdir=tmpunwdir,mask=mask,conncomp=True, deltemp=True)
-        unw, conncomp = unwrap_np(cpx, coh, defomax=defomax, tmpdir=tmpunwdir, conncomp=True, deltemp=True)
+        if use_tophu:
+            # cascade/unwrapper: tophu (Caltech multi-scale framework, https://tophu.readthedocs.io),
+            # operating on the fully prepared (clipped, GACOS-corrected, filtered, gap-filled) phase
+            print('unwrapping by tophu (multi-scale framework)')
+            tophuout = unwrap_with_tophu(cpx, coh, ifg_ml.lon, ifg_ml.lat, nlooks = ml*ml, tmpdir = tmpdir)
+            if tophuout is None:
+                print('tophu unwrapping failed - no result for this pair (see message above)')
+                return False
+            unw, conncomp = tophuout
+        else:
+            unw, conncomp = unwrap_np(cpx, coh, defomax=defomax, tmpdir=tmpunwdir, conncomp=True, deltemp=True)
         ifg_ml['unw']=ifg_ml['pha']
         ifg_ml['conncomp'] = ifg_ml['pha']
         ifg_ml['conncomp'].values = conncomp
         ifg_ml.unw.values=unw
         #ifg_ml['pha']=ifg_ml['filtpha']
-        if (not rampit) and add_resid:  # 2026/06: although we want to unwrap/add the resids ALWAYS.. (unless this is cascade), i need to check if there are no extra errors
+        if (not rampit) and add_resid and not use_tophu:  # 2026-07: tophu performs its own coarse->fine refinement; the extra snaphu residual pass would double-count
             # add residuals, using orig coh
             print('unwrapping residuals')
             cpx=pha2cpx(wrap2phase((ifg_ml['origpha'] - ifg_ml['filtpha']).fillna(0).values)) # fillna probably not needed
@@ -1454,7 +1593,7 @@ def process_frame(frame = 'dummy', ml = 10, thres = 0.3,
             nproc = 1, dolocal = False, specmag = False, defomax = 0.3,
             use_amp_stab = False, use_coh_stab = False, use_amp_coh = False, keep_coh_debug = True,
             freq=5405000000, gacosdir = '../GACOS', do_landmask = True, prefer_unfiltered = True,
-            fillby = 'nearest', use_rg_offs = False):
+            fillby = 'nearest', use_rg_offs = False, use_tophu = False):
     """Main function to process whole LiCSAR frame (i.e. unwrap all available interferograms within the frame). Works only at JASMIN.
 
     Args:
@@ -1479,6 +1618,11 @@ def process_frame(frame = 'dummy', ml = 10, thres = 0.3,
         do_landmask (boolean): if True, we will use GMT to prepare and use landmask if it does not exist
 
         use_rg_offs (boolean): if True, it will try find and use range offsets to support unwrapping
+        use_tophu (boolean): if True, the PRIMARY unwrapping is performed by the tophu multi-scale
+            framework (Caltech, https://tophu.readthedocs.io) instead of a direct snaphu call. It operates on
+            the fully prepared phase (after optional clipping, GACOS correction/removal, filtering and
+            gap-filling), in the goldstein/ADF path (the LiCSBAS default). Requires tophu to be installed -
+            otherwise processing is cancelled with installation instructions. Default: False (snaphu).
         use_amp_stab (boolean): apply amplitude stability index instead of coherence-per-interferogram for unwrapping
         use_coh_stab (boolean): apply (experimental) coherence stability index. not recommended (seems not logical to me) - worth investigating though (maybe helps against loop closure errors)
         use_amp_coh (boolean): another experiment, using avg amp multiplied by avg coh (of 12-day combinations, hardcoded now) as weights
@@ -1486,6 +1630,19 @@ def process_frame(frame = 'dummy', ml = 10, thres = 0.3,
         gacosdir (str): path to directory with *pair*.sltd.geo.tif files
         freq (float): SAR carrier frequency (used only for metadata, i.e. later steps in LiCSBAS). default: Sentinel-1 carrier frequency
     """
+    # tophu and cascade are ALTERNATIVE multi-scale strategies (tophu itself performs a
+    # coarse->fine cascade). If both are requested, tophu takes precedence: cascade is
+    # disabled (running both would double-cascade, which is not recommended/tested).
+    if cascade and use_tophu:
+        print('=' * 76, flush=True)
+        print('WARNING: both --cascade and --tophu were requested. tophu takes precedence', flush=True)
+        print('(it is itself a multi-scale / cascaded unwrapper - an alternative to LiCSAS cascade),', flush=True)
+        print('so CASCADE IS DISABLED: running a single tophu multi-scale pass instead.', flush=True)
+        print('(Running both would perform double cascading, which is not recommended/tested.)', flush=True)
+        print('=' * 76, flush=True)
+        cascade = False
+        only10 = True
+
     #if cascade and ml>9:
     #    only10 = False
     #if cascade and ml==1:
@@ -1768,7 +1925,7 @@ def process_frame(frame = 'dummy', ml = 10, thres = 0.3,
                                 lowpass=lowpass, goldstein=goldstein, specmag = specmag, pre_detrend = pre_detrend,
                                 keep_coh_debug = keep_coh_debug, gacoscorr = gacoscorr, cliparea_geo = cliparea_geo,
                                 subtract_gacos = subtract_gacos, dolocal=dolocal, do_landmask = do_landmask,
-                                prefer_unfiltered = prefer_unfiltered, use_rg_offs = use_rg_offs)
+                                prefer_unfiltered = prefer_unfiltered, use_rg_offs = use_rg_offs, use_tophu = use_tophu)
                     else:
                         phatif=os.path.join(geoifgdir, pair, pair+'.geo.'+ext+'.tif')
                         # let's use filt cc if exists...
@@ -1798,7 +1955,7 @@ def process_frame(frame = 'dummy', ml = 10, thres = 0.3,
                                                  thres = thres, defomax = defomax, add_resid = True, outtif = outtif, extweights = extweights, smooth = smooth,
                                                  lowpass=lowpass, goldstein=goldstein, specmag = specmag, pre_detrend = pre_detrend, landmask_tif = landmask_tif,
                                                  keep_coh_debug = keep_coh_debug, gacoscorr = gacoscorr, cliparea_geo = cliparea_geo,
-                                                 subtract_gacos = subtract_gacos, cascade = cascade, use_gamma = use_gamma, prevest = prevest)
+                                                 subtract_gacos = subtract_gacos, cascade = cascade, use_gamma = use_gamma, prevest = prevest, use_tophu = use_tophu)
                     (ifg_ml.unw.where(ifg_ml.mask_full > 0).values).astype(np.float32).tofile(pair+'/'+pair+'.unw')
                     ((ifg_ml.coh.where(ifg_ml.mask > 0)*255).astype(np.byte).fillna(0).values).tofile(pair+'/'+pair+'.cc')
                     if 'conncomp' in ifg_ml:
